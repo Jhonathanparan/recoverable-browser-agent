@@ -1,6 +1,6 @@
 import unittest
 
-from workflow import judge
+from review import judge, review_route
 
 
 class ReviewTests(unittest.TestCase):
@@ -29,6 +29,18 @@ class ReviewTests(unittest.TestCase):
     def test_currency_mismatch_stops_packet(self):
         self.state["browser_evidence"]["currency"] = "CAD"
         self.assertEqual(judge(self.state)["packet"]["decision"], "evidence_mismatch")
+
+    def test_manager_review_enabled_only_for_matching_high_value_invoice(self):
+        self.state["require_review"] = True
+        packet = judge(self.state)["packet"]
+        self.assertEqual(packet["review"], {"status": "pending"})
+        self.assertEqual(review_route({"packet": packet}), "manager_review")
+
+        self.state["browser_evidence"]["invoice"] = "INV-103"
+        packet = judge(self.state)["packet"]
+        self.assertFalse(packet["checks"]["invoice_matches"])
+        self.assertNotIn("review", packet)
+        self.assertEqual(review_route({"packet": packet}), "done")
 
 
 if __name__ == "__main__":

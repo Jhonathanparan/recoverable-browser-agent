@@ -1,5 +1,7 @@
 """Check recovery and invoice-review decisions in a real browser."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import json
 from pathlib import Path
 import subprocess
@@ -16,6 +18,58 @@ def parse_packet(result: subprocess.CompletedProcess) -> dict:
         raise RuntimeError(f"workflow failed:\n{result.stdout}{result.stderr}")
     start = result.stdout.index("{")
     return json.loads(result.stdout[start:])
+
+
+def verify_manager_review(command: list[str]) -> None:
+    review_command = command + ["--thread", "approval"]
+    pending = parse_packet(run(review_command, "--require-review"))
+    checkpoint = parse_packet(run(review_command, "--status"))
+    if (
+        pending.get("review") != {"status": "pending"}
+        or not checkpoint["awaiting_review"] or checkpoint["packet"] != pending
+    ):
+        raise RuntimeError(f"review was not persisted: {checkpoint}")
+    blocked = run(review_command, "--resume")
+    if blocked.returncode != 2 or "manager review is pending" not in blocked.stderr:
+        raise RuntimeError("an ordinary retry was able to skip the review gate")
+    print("PASS: pending review survived a process restart and an ordinary resume could not skip it.")
+
+    metadata = ("--reviewer", "Demo Manager", "--reason", "Checked the synthetic invoice.")
+    first = run(review_command, "--decision", "approve", *metadata)
+    approved = parse_packet(first)
+    review = approved["review"]
+    if (
+        "worker:" in first.stdout or review["status"] != "approved"
+        or review["reviewer"] != metadata[1] or review["reason"] != metadata[3]
+        or datetime.fromisoformat(review["recorded_at"]).utcoffset() is None
+        or {**approved, "review": {"status": "pending"}} != pending
+    ):
+        raise RuntimeError(f"approval changed the packet or lost review metadata: {approved}")
+    repeated = run(review_command, "--decision", "reject", *metadata)
+    if repeated.returncode != 2 or "no pending manager review" not in repeated.stderr:
+        raise RuntimeError("a completed decision could be replaced")
+    print("PASS: approval recorded the reviewer and reason, preserved evidence, and blocked replacement.")
+
+    reject_command = command + ["--thread", "rejection"]
+    parse_packet(run(reject_command, "--require-review"))
+    rejected = parse_packet(run(reject_command, "--decision", "reject", *metadata))
+    if rejected["review"]["status"] != "rejected":
+        raise RuntimeError(f"rejection did not persist: {rejected}")
+    print("PASS: a separate manager review can be rejected.")
+
+    race_command = command + ["--thread", "concurrent-review"]
+    parse_packet(run(race_command, "--require-review"))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [pool.submit(run, race_command, "--decision", choice, *metadata)
+                    for choice in ("approve", "reject")]
+        results = [request.result() for request in requests]
+    if sorted(result.returncode for result in results) != [0, 2]:
+        raise RuntimeError("conflicting decisions did not produce exactly one winner")
+    saved = parse_packet(run(race_command, "--status"))
+    winner = parse_packet(next(result for result in results if result.returncode == 0))
+    if saved["awaiting_review"] or saved["packet"] != winner:
+        raise RuntimeError("the winning review was not saved as the final packet")
+    print("PASS: concurrent approve and reject commands yielded one durable decision.")
 
 
 def main() -> None:
@@ -64,6 +118,7 @@ def main() -> None:
         ):
             raise RuntimeError(f"mismatched total failed to block clearance: {mismatch}")
         print("PASS: the one-cent discrepancy blocked clearance and preserved both totals.")
+        verify_manager_review(command)
 
 
 if __name__ == "__main__":
