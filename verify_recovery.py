@@ -35,7 +35,14 @@ def verify_manager_review(command: list[str]) -> None:
     print("PASS: pending review survived a process restart and an ordinary resume could not skip it.")
 
     metadata = ("--reviewer", "Demo Manager", "--reason", "Checked the synthetic invoice.")
-    first = run(review_command, "--decision", "approve", *metadata)
+    wrong = run(review_command, "--decision", "approve", *metadata, "--expect-evidence", "0" * 64)
+    if wrong.returncode != 1 or "differs from the pending packet" not in wrong.stderr:
+        raise RuntimeError("a mismatched evidence ID did not block the approval")
+    if parse_packet(run(review_command, "--status")) != checkpoint:
+        raise RuntimeError("a rejected approval changed the pending checkpoint")
+    print("PASS: a mismatched evidence ID left the approval gate unchanged.")
+
+    first = run(review_command, "--decision", "approve", *metadata, "--expect-evidence", pending["evidence_id"])
     approved = parse_packet(first)
     review = approved["review"]
     if (
@@ -49,6 +56,14 @@ def verify_manager_review(command: list[str]) -> None:
     if repeated.returncode != 2 or "no pending manager review" not in repeated.stderr:
         raise RuntimeError("a completed decision could be replaced")
     print("PASS: approval recorded the reviewer and reason, preserved evidence, and blocked replacement.")
+
+    trace = parse_packet(run(review_command, "--history"))["checkpoints"]
+    states = [entry["review_status"] for entry in trace if entry["review_status"] is not None]
+    if states != ["pending", "approved"] or trace[-1]["evidence_id"] != pending["evidence_id"]:
+        raise RuntimeError("checkpoint history does not show the review transition")
+    if metadata[1] in json.dumps(trace) or metadata[3] in json.dumps(trace):
+        raise RuntimeError("checkpoint history exposed reviewer details")
+    print("PASS: history showed pending and approved checkpoints with the same evidence ID.")
 
     reject_command = command + ["--thread", "rejection"]
     parse_packet(run(reject_command, "--require-review"))
@@ -90,6 +105,14 @@ def main() -> None:
             if failure.stdout.count(name) != 1:
                 raise RuntimeError(f"worker did not run exactly once before timeout: {name}")
 
+        history = parse_packet(run(recovery_command, "--history"))["checkpoints"]
+        tasks = {task["worker"]: task for task in history[-1]["tasks"]}
+        if (
+            not tasks["browser_worker"]["had_error"] or tasks["browser_worker"]["result_saved"]
+            or not tasks["audit_amounts"]["result_saved"] or not tasks["audit_policy"]["result_saved"]
+        ):
+            raise RuntimeError("history did not distinguish the failed worker from completed workers")
+
         recovery = run(recovery_command, "--resume")
         if recovery.returncode or recovery.stdout.count("browser worker:") != 1:
             raise RuntimeError(f"browser did not recover:\n{recovery.stdout}{recovery.stderr}")
@@ -100,6 +123,13 @@ def main() -> None:
         if packet["decision"] != "manager_review_required" or packet["evidence"]["total_cents"] != 6725:
             raise RuntimeError(f"unexpected review packet: {packet}")
         print("PASS: browser timed out, resumed alone, and verified the $67.25 invoice.")
+
+        recovered_history = parse_packet(run(recovery_command, "--history"))["checkpoints"]
+        recovered_tasks = [task for entry in recovered_history for task in entry["tasks"]
+                           if task["worker"] == "browser_worker"]
+        if not any(task["had_error"] and task["result_saved"] for task in recovered_tasks):
+            raise RuntimeError("history lost evidence of the failed attempt or its recovered result")
+        print("PASS: history retained both the browser error flag and the recovered result flag.")
 
         repeated = run(recovery_command, "--resume")
         if "worker:" in repeated.stdout or parse_packet(repeated) != packet:

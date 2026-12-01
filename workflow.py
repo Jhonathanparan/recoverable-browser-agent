@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -12,8 +13,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
 from browser_worker import browse_invoice
+from history import checkpoint_history
 from portal import PortalFault
-from review import ReviewerResponse, State, judge, manager_review, review_route
+from review import ReviewerResponse, State, judge, manager_review, review_evidence_id, review_route
 
 INVOICES = {
     "INV-103": {"vendor": "Cedar Courier", "lines": [3500, 1500]},
@@ -88,10 +90,12 @@ def main() -> None:
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--resume", action="store_true", help="retry unfinished workers or replay a packet")
     actions.add_argument("--status", action="store_true", help="print the last checkpoint without running workers")
+    actions.add_argument("--history", action="store_true", help="show saved checkpoints in execution order")
     actions.add_argument("--decision", choices=("approve", "reject"), help="record a pending manager review")
     parser.add_argument("--require-review", action="store_true", help="pause for manager review when policy requires it")
     parser.add_argument("--reviewer", help="name to record with a review decision")
     parser.add_argument("--reason", help="reason to record with a review decision")
+    parser.add_argument("--expect-evidence", help="only decide on a packet with this evidence ID")
     faults = parser.add_mutually_exclusive_group()
     faults.add_argument("--fail-browser", dest="portal_fault", action="store_const",
                         const="missing-total", help="hide the invoice total to trigger a browser timeout")
@@ -102,13 +106,17 @@ def main() -> None:
     parser.add_argument("--model-url", default="http://localhost:11434")
     args = parser.parse_args()
 
-    existing_action = args.resume or args.status or args.decision is not None
+    existing_action = args.resume or args.status or args.history or args.decision is not None
     if args.require_review and existing_action:
         parser.error("--require-review applies when starting a new thread")
     if args.decision and not all(value and value.strip() for value in (args.reviewer, args.reason)):
         parser.error("--decision requires a nonempty --reviewer and --reason")
     if not args.decision and (args.reviewer is not None or args.reason is not None):
         parser.error("--reviewer and --reason require --decision")
+    if args.expect_evidence is not None and (
+        not args.decision or not re.fullmatch(r"[0-9a-f]{64}", args.expect_evidence)
+    ):
+        parser.error("--expect-evidence requires --decision and a 64-character lowercase hex ID")
 
     db = args.db.resolve()
     try:
@@ -128,6 +136,12 @@ def main() -> None:
                     "packet": snapshot.values.get("packet"),
                 }, indent=2))
                 return
+            if args.history:
+                print(json.dumps({
+                    "thread": args.thread,
+                    "checkpoints": checkpoint_history(graph.get_state_history(config)),
+                }, indent=2))
+                return
             if args.decision:
                 if snapshot.next != ("manager_review",) or len(snapshot.interrupts) != 1:
                     parser.error("this thread has no pending manager review")
@@ -136,6 +150,7 @@ def main() -> None:
                     "reviewer": args.reviewer.strip(),
                     "reason": args.reason.strip(),
                     "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "evidence_id": review_evidence_id(snapshot.values["packet"], args.expect_evidence),
                 }
                 invocation = Command(resume={snapshot.interrupts[0].id: response})
             elif args.resume:

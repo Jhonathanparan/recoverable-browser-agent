@@ -1,5 +1,8 @@
 """Compare independently collected invoice evidence and record human review."""
 
+from hashlib import sha256
+from hmac import compare_digest
+import json
 from typing import Literal, NotRequired
 
 from langgraph.types import interrupt
@@ -33,6 +36,7 @@ class ReviewerResponse(TypedDict):
     reviewer: str
     reason: str
     recorded_at: str
+    evidence_id: NotRequired[str]
 
 
 class ReviewRecord(TypedDict):
@@ -49,6 +53,7 @@ class ReviewPacket(TypedDict):
     policy: ApprovalPolicy
     evidence: BrowserEvidence
     checks: dict[str, bool]
+    evidence_id: NotRequired[str]
     review: NotRequired[ReviewRecord]
 
 
@@ -60,6 +65,21 @@ class State(TypedDict, total=False):
     policy: ApprovalPolicy
     browser_evidence: BrowserEvidence
     packet: ReviewPacket
+
+
+def review_evidence_id(packet: ReviewPacket, expected: str | None = None) -> str:
+    # Only the evaluated facts belong to the digest. Approval metadata can
+    # change without changing the evidence the reviewer inspected.
+    fields = ("invoice", "decision", "amounts", "policy", "evidence", "checks")
+    evidence = {key: packet[key] for key in fields}
+    encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+    fingerprint = sha256(encoded).hexdigest()
+    stored = packet.get("evidence_id")
+    if stored is not None and not compare_digest(stored, fingerprint):
+        raise ValueError("saved invoice evidence does not match its fingerprint")
+    if expected is not None and not compare_digest(expected, fingerprint):
+        raise ValueError("the supplied evidence ID differs from the pending packet")
+    return fingerprint
 
 
 def judge(state: State) -> State:
@@ -83,6 +103,7 @@ def judge(state: State) -> State:
         "invoice": plan["invoice"], "decision": decision,
         "amounts": amounts, "policy": policy, "evidence": evidence, "checks": checks,
     }
+    packet["evidence_id"] = review_evidence_id(packet)
     if state.get("require_review") and decision == "manager_review_required":
         packet["review"] = {"status": "pending"}
     return {"packet": packet}
@@ -105,10 +126,11 @@ def manager_review(state: State) -> State:
                for key in ("reviewer", "reason", "recorded_at"))
     ):
         raise ValueError("a review requires a decision, reviewer, reason and timestamp")
+    fingerprint = review_evidence_id(packet, response.get("evidence_id"))
     review: ReviewRecord = {
         "status": "approved" if response["decision"] == "approve" else "rejected",
         "reviewer": response["reviewer"],
         "reason": response["reason"],
         "recorded_at": response["recorded_at"],
     }
-    return {"packet": {**packet, "review": review}}
+    return {"packet": {**packet, "evidence_id": fingerprint, "review": review}}

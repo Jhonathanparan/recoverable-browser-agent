@@ -1,6 +1,6 @@
 import unittest
 
-from review import judge, review_route
+from review import judge, review_evidence_id, review_route
 
 
 class ReviewTests(unittest.TestCase):
@@ -41,6 +41,21 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse(packet["checks"]["invoice_matches"])
         self.assertNotIn("review", packet)
         self.assertEqual(review_route({"packet": packet}), "done")
+
+    def test_evidence_id_covers_checks_and_amount_but_excludes_review_metadata(self):
+        packet = judge(self.state)["packet"]
+        fingerprint = packet["evidence_id"]
+        approved = {**packet, "review": {"status": "approved", "reviewer": "Demo Manager"}}
+        self.assertEqual(review_evidence_id(approved, fingerprint), fingerprint)
+
+        modified = {**packet, "evidence": {**packet["evidence"], "total_cents": 6724}}
+        with self.assertRaisesRegex(ValueError, "does not match its fingerprint"):
+            review_evidence_id(modified)
+
+    def test_mismatched_expected_id_fails(self):
+        packet = judge(self.state)["packet"]
+        with self.assertRaisesRegex(ValueError, "differs from the pending packet"):
+            review_evidence_id(packet, "0" * 64)
 
 
 if __name__ == "__main__":
